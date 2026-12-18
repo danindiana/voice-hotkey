@@ -80,7 +80,7 @@ echo 'pgrep xbindkeys >/dev/null || xbindkeys' >> ~/.zshrc
 5. Press **Enter** in the xterm to stop
 6. Whisper transcribes in ~1–3 s (GPU) or ~5–15 s (CPU)
 7. xterm closes; your original window regains focus
-8. The transcript is typed in and **Enter is pressed automatically**
+8. The transcript is typed into your prompt — review and press **Enter** to submit (or pass `--submit` to auto-submit)
 
 ### Changing the hotkey
 
@@ -105,10 +105,10 @@ pkill xbindkeys && xbindkeys
 
 ```bash
 FOCUSED=$(xdotool getactivewindow)   # ← save before xterm steals focus
-# ... xterm runs voice-input, writes transcript to tmpfile ...
+# ... xterm runs voice-input, writes transcript + exit code via discrete argv ...
 xdotool windowfocus --sync "$FOCUSED"
 xdotool type --clearmodifiers --delay 20 -- "$TRANSCRIPT"
-xdotool key Return
+# pass --submit to also run: xdotool key Return
 ```
 
 ---
@@ -124,7 +124,7 @@ xdotool key Return
 | `small` | 466 MB | ~1 GB | ~0.3 s |
 | `base` | 142 MB | <1 GB | ~0.2 s |
 
-Change via `voice-input --model medium` (edit `voice-hotkey` to pass the flag).
+Change via `voice-hotkey --model medium` (or set `VOICE_WHISPER_MODEL=medium`).
 
 ---
 

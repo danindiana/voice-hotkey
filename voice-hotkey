@@ -1,22 +1,150 @@
-#!/bin/bash
-# voice-hotkey — push-to-talk wrapper for Claude Code / any terminal
-# Captures focused window, records via voice-input, types transcript back into it.
-#
-# Stderr (status messages) shows in xterm for UX feedback.
-# Stdout (transcript only) is captured to tempfile, then typed via xdotool.
+#!/usr/bin/env bash
+# voice-hotkey — push-to-talk wrapper for Claude Code / any X11 terminal
+# Captures focused window, records via voice-input in a small xterm, sanitizes
+# the transcript, restores focus, and types it back (without auto-submit unless
+# --submit is explicitly passed).
 
-FOCUSED=$(xdotool getactivewindow)
-TMPFILE=$(mktemp /tmp/voice-XXXXXX.txt)
+set -euo pipefail
+
+MODEL=""
+SUBMIT=false
+TMPFILE=""
+STATUSFILE=""
+LOCKFILE=""
+LOCK_FD=""
+
+usage() {
+    cat <<'EOF'
+voice-hotkey — global push-to-talk wrapper around voice-input
+
+USAGE
+  voice-hotkey [OPTIONS]
+
+OPTIONS
+  --model <name>   Pass a specific Whisper model to voice-input (e.g. medium, small)
+  --submit         Press Return after typing the transcript (default: off)
+  --help, -h       Show this help and exit
+EOF
+}
+
+die() {
+    printf '[voice-hotkey] Error: %s\n' "$*" >&2
+    exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        --submit)
+            SUBMIT=true
+            ;;
+        --model)
+            [[ $# -ge 2 && -n "$2" ]] || die "--model requires a non-empty model name"
+            MODEL="$2"
+            shift
+            ;;
+        --model=*)
+            MODEL="${1#--model=}"
+            [[ -n "$MODEL" ]] || die "--model requires a non-empty model name"
+            ;;
+        *)
+            die "unknown option: $1 (try --help)"
+            ;;
+    esac
+    shift
+done
+
+if [[ -n "$MODEL" ]]; then
+    if [[ ! "$MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ || "$MODEL" == *".."* ]]; then
+        die "invalid model name: $MODEL"
+    fi
+fi
+
+for dep in voice-input xterm xdotool; do
+    command -v "$dep" >/dev/null 2>&1 || die "required command not found in PATH: $dep"
+done
+
+# Guard against double-triggering if the hotkey is pressed while already recording.
+LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+LOCKFILE="${LOCK_DIR}/voice-hotkey-${UID}.lock"
+if command -v flock >/dev/null 2>&1; then
+    exec {LOCK_FD}>"$LOCKFILE"
+    if ! flock -n "$LOCK_FD"; then
+        printf '[voice-hotkey] Already recording (lock held: %s)\n' "$LOCKFILE" >&2
+        exit 0
+    fi
+fi
+
+cleanup() {
+    if [[ -n "$TMPFILE" || -n "$STATUSFILE" ]]; then
+        rm -f -- "$TMPFILE" "$STATUSFILE"
+        TMPFILE=""
+        STATUSFILE=""
+    fi
+    if [[ -n "$LOCK_FD" ]]; then
+        exec {LOCK_FD}>&- 2>/dev/null || true
+        LOCK_FD=""
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+FOCUSED="$(xdotool getactivewindow 2>/dev/null || true)"
+if [[ ! "$FOCUSED" =~ ^[0-9]+$ ]]; then
+    die "could not determine active X11 window ID (is DISPLAY set under X11?)"
+fi
+
+umask 077
+TMP_ROOT="${TMPDIR:-/tmp}"
+TMPFILE="$(mktemp "${TMP_ROOT%/}/voice-hotkey-XXXXXX.txt")"
+STATUSFILE="$(mktemp "${TMP_ROOT%/}/voice-hotkey-XXXXXX.rc")"
+
+# Pass paths and flags as discrete argv elements ($1, $2, $3) so TMPDIR/TMPFILE
+# characters (spaces, quotes, $(), semicolons) can NEVER be shell-interpreted.
+# shellcheck disable=SC2016
+XTERM_SCRIPT='
+out="$1"
+rcfile="$2"
+model="$3"
+args=(--mode print)
+if [[ -n "$model" ]]; then
+    args+=(--model "$model")
+fi
+if voice-input "${args[@]}" > "$out"; then
+    printf "0\n" > "$rcfile"
+else
+    printf "%d\n" "$?" > "$rcfile"
+fi
+echo
+echo "[closing in 1s]"
+sleep 1
+'
 
 xterm -T "Push-to-Talk" -geometry 64x8-0+0 \
     -fa "Monospace" -fs 11 \
-    -e "bash -c 'voice-input --mode print > \"$TMPFILE\"; echo; echo \"[closing in 1s]\"; sleep 1'" 2>/dev/null
+    -e bash -c "$XTERM_SCRIPT" _ "$TMPFILE" "$STATUSFILE" "$MODEL" 2>/dev/null || true
 
-TRANSCRIPT=$(cat "$TMPFILE")
-rm -f "$TMPFILE"
+VOICE_RC="$(cat -- "$STATUSFILE" 2>/dev/null || printf '1')"
+if [[ "$VOICE_RC" != "0" ]]; then
+    exit 0
+fi
 
-if [[ -n "$TRANSCRIPT" && "$TRANSCRIPT" != *"[voice-input] Error"* ]]; then
-    xdotool windowfocus --sync "$FOCUSED"
-    sleep 0.15
-    xdotool type --clearmodifiers --delay 20 -- "$TRANSCRIPT"
+RAW_TRANSCRIPT="$(cat -- "$TMPFILE" 2>/dev/null || true)"
+# Strip CR/LF/tabs/control chars so populating the prompt can NEVER trigger
+# unintended command execution when --submit is false.
+TRANSCRIPT="$(printf '%s' "$RAW_TRANSCRIPT" | tr '\r\n\t' '   ' | tr -d '[:cntrl:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+
+if [[ -z "$TRANSCRIPT" ]]; then
+    exit 0
+fi
+
+xdotool windowfocus --sync "$FOCUSED"
+sleep 0.15
+xdotool type --clearmodifiers --delay 20 -- "$TRANSCRIPT"
+if [[ "$SUBMIT" == true ]]; then
+    xdotool key Return
 fi

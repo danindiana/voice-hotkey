@@ -91,6 +91,17 @@ def test_help_and_invalid_args() -> None:
         ["--model="],
         ["--model", "../etc/passwd"],
         ["--model", "-rf"],
+        ["--lang"],
+        ["--lang="],
+        ["--lang", "EN"],
+        ["--lang", "en;id"],
+        ["--lang", "english"],
+        ["--silence-ms"],
+        ["--silence-ms="],
+        ["--silence-ms", "50"],
+        ["--silence-ms", "99999"],
+        ["--silence-ms", "0300"],
+        ["--silence-ms", "abc"],
     ]:
         r = subprocess.run([str(SCRIPT), *bad], capture_output=True, text=True, check=False)
         assert r.returncode != 0, f"voice-hotkey must reject {bad}"
@@ -106,7 +117,7 @@ def test_sanitizes_newlines_and_prevents_tmpdir_command_injection(tmp_path: Path
 
     log_file = _setup_mock_bin(
         bin_dir,
-        voice_output="hello\nrm -rf /\r\x07\t$(echo pwn)\n",
+        voice_output="\x1b[31mhello\nrm -rf /\r\x07\t\u202e\u009b$(echo pwn)\n",
     )
 
     res = subprocess.run(
@@ -184,3 +195,53 @@ def test_concurrent_invocation_skipped_via_flock(tmp_path: Path) -> None:
     assert p1.returncode == 0
     assert p2.returncode == 0
     assert "Already recording" in p2.stderr
+
+
+def test_lang_auto_stop_and_silence_ms_forwarded(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = _setup_mock_bin(bin_dir, voice_output="hola mundo")
+
+    res = subprocess.run(
+        [
+            str(SCRIPT),
+            "--model=small",
+            "--lang",
+            "auto",
+            "--auto-stop",
+            "--silence-ms=1200",
+        ],
+        env=_env_with(bin_dir, {"TMPDIR": str(tmp_path)}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (
+        (bin_dir / "voice-input.args").read_text(encoding="utf-8").strip()
+        == "--mode print --model small --lang auto --auto-stop --silence-ms 1200"
+    )
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert lines == [
+        "windowfocus --sync 12345678",
+        "type --clearmodifiers --delay 20 -- hola mundo",
+    ]
+
+
+def test_no_auto_stop_flag_forwarded(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _setup_mock_bin(bin_dir, voice_output="manual mode")
+
+    res = subprocess.run(
+        [str(SCRIPT), "--no-auto-stop"],
+        env=_env_with(bin_dir, {"TMPDIR": str(tmp_path)}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (
+        (bin_dir / "voice-input.args").read_text(encoding="utf-8").strip()
+        == "--mode print --no-auto-stop"
+    )

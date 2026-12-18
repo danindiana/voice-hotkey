@@ -5,8 +5,12 @@
 # --submit is explicitly passed).
 
 set -euo pipefail
+umask 077
 
 MODEL=""
+LANG_CODE=""
+AUTO_STOP=""
+SILENCE_MS=""
 SUBMIT=false
 TMPFILE=""
 STATUSFILE=""
@@ -21,9 +25,13 @@ USAGE
   voice-hotkey [OPTIONS]
 
 OPTIONS
-  --model <name>   Pass a specific Whisper model to voice-input (e.g. medium, small)
-  --submit         Press Return after typing the transcript (default: off)
-  --help, -h       Show this help and exit
+  --model <name>     Pass a specific Whisper model to voice-input (e.g. medium, small)
+  --lang <code>      Whisper language code (e.g. en, es, fr, auto)
+  --auto-stop        Hands-free mode: stop recording automatically after silence
+  --no-auto-stop     Force manual Enter stop (overrides auto_stop in config.toml)
+  --silence-ms <ms>  Silence duration before --auto-stop triggers (300–10000 ms)
+  --submit           Press Return after typing the transcript (default: off)
+  --help, -h         Show this help and exit
 EOF
 }
 
@@ -50,6 +58,30 @@ while [[ $# -gt 0 ]]; do
             MODEL="${1#--model=}"
             [[ -n "$MODEL" ]] || die "--model requires a non-empty model name"
             ;;
+        --lang)
+            [[ $# -ge 2 && -n "$2" ]] || die "--lang requires a language code or 'auto'"
+            LANG_CODE="$2"
+            shift
+            ;;
+        --lang=*)
+            LANG_CODE="${1#--lang=}"
+            [[ -n "$LANG_CODE" ]] || die "--lang requires a language code or 'auto'"
+            ;;
+        --auto-stop)
+            AUTO_STOP="on"
+            ;;
+        --no-auto-stop)
+            AUTO_STOP="off"
+            ;;
+        --silence-ms)
+            [[ $# -ge 2 && -n "$2" ]] || die "--silence-ms requires a value in milliseconds (300-10000)"
+            SILENCE_MS="$2"
+            shift
+            ;;
+        --silence-ms=*)
+            SILENCE_MS="${1#--silence-ms=}"
+            [[ -n "$SILENCE_MS" ]] || die "--silence-ms requires a value in milliseconds (300-10000)"
+            ;;
         *)
             die "unknown option: $1 (try --help)"
             ;;
@@ -63,14 +95,35 @@ if [[ -n "$MODEL" ]]; then
     fi
 fi
 
+if [[ -n "$LANG_CODE" ]]; then
+    if [[ ! "$LANG_CODE" =~ ^(auto|[a-z]{2,3})$ ]]; then
+        die "invalid language code: $LANG_CODE (expected 'auto' or 2-3 lowercase ASCII letters)"
+    fi
+fi
+
+if [[ -n "$SILENCE_MS" ]]; then
+    if [[ ! "$SILENCE_MS" =~ ^[1-9][0-9]{2,4}$ ]] || (( 10#$SILENCE_MS < 300 || 10#$SILENCE_MS > 10000 )); then
+        die "invalid --silence-ms: $SILENCE_MS (expected integer 300..10000)"
+    fi
+fi
+
 for dep in voice-input xterm xdotool; do
     command -v "$dep" >/dev/null 2>&1 || die "required command not found in PATH: $dep"
 done
 
 # Guard against double-triggering if the hotkey is pressed while already recording.
-LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}"
-LOCKFILE="${LOCK_DIR}/voice-hotkey-${UID}.lock"
-if command -v flock >/dev/null 2>&1; then
+# Use a user-private directory (never a predictable path in world-writable /tmp).
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" ]]; then
+    LOCK_DIR="${XDG_RUNTIME_DIR}"
+elif [[ -n "${HOME:-}" ]]; then
+    LOCK_DIR="${HOME}/.cache/voice-input"
+    mkdir -p -- "$LOCK_DIR"
+    chmod 700 -- "$LOCK_DIR" 2>/dev/null || true
+else
+    LOCK_DIR=""
+fi
+if [[ -n "$LOCK_DIR" ]] && command -v flock >/dev/null 2>&1; then
+    LOCKFILE="${LOCK_DIR}/voice-hotkey.lock"
     exec {LOCK_FD}>"$LOCKFILE"
     if ! flock -n "$LOCK_FD"; then
         printf '[voice-hotkey] Already recording (lock held: %s)\n' "$LOCKFILE" >&2
@@ -98,21 +151,34 @@ if [[ ! "$FOCUSED" =~ ^[0-9]+$ ]]; then
     die "could not determine active X11 window ID (is DISPLAY set under X11?)"
 fi
 
-umask 077
 TMP_ROOT="${TMPDIR:-/tmp}"
-TMPFILE="$(mktemp "${TMP_ROOT%/}/voice-hotkey-XXXXXX.txt")"
-STATUSFILE="$(mktemp "${TMP_ROOT%/}/voice-hotkey-XXXXXX.rc")"
+TMPFILE="$(mktemp -- "${TMP_ROOT%/}/voice-hotkey-XXXXXX.txt")"
+STATUSFILE="$(mktemp -- "${TMP_ROOT%/}/voice-hotkey-XXXXXX.rc")"
 
-# Pass paths and flags as discrete argv elements ($1, $2, $3) so TMPDIR/TMPFILE
+# Pass paths and flags as discrete argv elements ($1..$6) so TMPDIR/TMPFILE
 # characters (spaces, quotes, $(), semicolons) can NEVER be shell-interpreted.
 # shellcheck disable=SC2016
 XTERM_SCRIPT='
 out="$1"
 rcfile="$2"
 model="$3"
+lang="$4"
+auto_stop="$5"
+silence_ms="$6"
 args=(--mode print)
 if [[ -n "$model" ]]; then
     args+=(--model "$model")
+fi
+if [[ -n "$lang" ]]; then
+    args+=(--lang "$lang")
+fi
+if [[ "$auto_stop" == "on" ]]; then
+    args+=(--auto-stop)
+elif [[ "$auto_stop" == "off" ]]; then
+    args+=(--no-auto-stop)
+fi
+if [[ -n "$silence_ms" ]]; then
+    args+=(--silence-ms "$silence_ms")
 fi
 if voice-input "${args[@]}" > "$out"; then
     printf "0\n" > "$rcfile"
@@ -126,7 +192,7 @@ sleep 1
 
 xterm -T "Push-to-Talk" -geometry 64x8-0+0 \
     -fa "Monospace" -fs 11 \
-    -e bash -c "$XTERM_SCRIPT" _ "$TMPFILE" "$STATUSFILE" "$MODEL" 2>/dev/null || true
+    -e bash -c "$XTERM_SCRIPT" _ "$TMPFILE" "$STATUSFILE" "$MODEL" "$LANG_CODE" "$AUTO_STOP" "$SILENCE_MS" 2>/dev/null || true
 
 VOICE_RC="$(cat -- "$STATUSFILE" 2>/dev/null || printf '1')"
 if [[ "$VOICE_RC" != "0" ]]; then
@@ -134,9 +200,22 @@ if [[ "$VOICE_RC" != "0" ]]; then
 fi
 
 RAW_TRANSCRIPT="$(cat -- "$TMPFILE" 2>/dev/null || true)"
-# Strip CR/LF/tabs/control chars so populating the prompt can NEVER trigger
-# unintended command execution when --submit is false.
-TRANSCRIPT="$(printf '%s' "$RAW_TRANSCRIPT" | tr '\r\n\t' '   ' | tr -d '[:cntrl:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+# Strip CR/LF/tabs/C0/C1/Bidi control characters so populating the prompt can
+# NEVER trigger unintended command execution or terminal spoofing.
+if command -v python3 >/dev/null 2>&1; then
+    TRANSCRIPT="$(python3 -c '
+import re, sys, unicodedata
+s = sys.stdin.read()
+s = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", s)
+s = re.sub(r"\x1b[\]PX^_].*?(?:\x07|\x1b\\|\u009c)", "", s, flags=re.S)
+s = s.translate(str.maketrans("\r\n\t", "   "))
+bidi = {0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069}
+out = "".join(c for c in s if ord(c) not in bidi and unicodedata.category(c) != "Cc")
+sys.stdout.write(out.strip())
+' <<< "$RAW_TRANSCRIPT")"
+else
+    TRANSCRIPT="$(printf '%s' "$RAW_TRANSCRIPT" | tr '\r\n\t' '   ' | tr -d '[:cntrl:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+fi
 
 if [[ -z "$TRANSCRIPT" ]]; then
     exit 0

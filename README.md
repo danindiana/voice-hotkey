@@ -82,6 +82,24 @@ echo 'pgrep xbindkeys >/dev/null || xbindkeys' >> ~/.zshrc
 7. xterm closes; your original window regains focus
 8. The transcript is typed into your prompt — review and press **Enter** to submit (or pass `--submit` to auto-submit)
 
+### CLI options
+
+| Flag | Purpose |
+|------|---------|
+| `--model <name>` | Override Whisper model (e.g. `medium`, `small`) |
+| `--lang <code>` | Whisper language code (`en`, `es`, `fr`, `auto`, …) |
+| `--auto-stop` | Hands-free recording: stop automatically after trailing silence |
+| `--no-auto-stop` | Force manual Enter stop (overrides `auto_stop = true` in `config.toml`) |
+| `--silence-ms <ms>` | Silence duration before `--auto-stop` triggers (`300`–`10000` ms) |
+| `--submit` | Press Return after typing the transcript (default: off) |
+
+For hands-free dictation from your hotkey, set `~/.xbindkeysrc` to:
+
+```
+"/usr/local/bin/voice-hotkey --auto-stop --lang auto"
+  Control+alt+v
+```
+
 ### Changing the hotkey
 
 Edit `~/.xbindkeysrc`:
